@@ -1,0 +1,39 @@
+name: 同步游戏
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: pocket-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'passiondong/pocket-play' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 获取加密发布内容
+        env:
+          PUBLISH_READ: ${{ secrets.PUBLISH_READ }}
+        run: node sync.cjs
+      - name: 发布变更
+        id: push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git add -- g/
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Sync encrypted invitations'
+            git push origin HEAD:main
+            echo 'changed=yes' >> "$GITHUB_OUTPUT"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+          fi
+      - name: 核对线上开关
+        if: steps.push.outputs.changed == 'yes' || github.event_name == 'workflow_dispatch'
+        run: node sync.cjs --check
