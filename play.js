@@ -1,13 +1,16 @@
 (()=>{
 'use strict';
-const el=q=>document.querySelector(q),title=el('h1'),bar=el('progress'),btn=el('button'),tip=el('p'),prefs=el('#consent');
+const el=q=>document.querySelector(q),title=el('h1'),bar=el('progress'),btn=el('button'),tip=el('p'),prefs=el('#options')||el('#consent'),choice=el('#stats');
+// A previously cached invitation can still load this script during rollout.
+if(!el('#options')){tip.textContent='加载完成后自动进入';prefs.hidden=true}
 const read=h=>/^#([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{43})(?=$|[?&/])/.exec(h);
 const urlMatch=read(location.hash);
 const rnd=()=>btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const raw=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+let stopStats=null;
 let ended=false,frame=null,checker=0,version=0,grant='';
 function fail(text,retry=false){
- if(ended)return;ended=true;clearInterval(checker);if(frame)frame.remove();
+ if(ended)return;ended=true;stopStats?.();clearInterval(checker);if(frame)frame.remove();
  title.textContent=text;bar.hidden=true;btn.hidden=!retry;prefs.hidden=true;
  btn.disabled=false;btn.textContent='重新加载';btn.onclick=()=>location.reload();
  tip.textContent=retry?'网络暂时不稳定，请稍后重试。':'请重新打开朋友分享的完整链接或长按识别二维码。'
@@ -42,7 +45,14 @@ function stats(id,invite){
  // Analytics never controls the player. Only the GitHub gate can stop it.
  const api='https://pocket-play-console.dong852956196.workers.dev/api/';
  let device=rnd(),last=performance.now(),tap=last,acc=0,hidden=document.hidden,seq=0,sid='',busy=false,backoff=0,fails=0;
- try{const d=localStorage.getItem('pocket-device');if(d&&/^[\w-]{43}$/.test(d))device=d;else localStorage.setItem('pocket-device',device)}catch{}
+ let running=true;
+ try{
+  const day=Math.floor((Date.now()+28800000)/86400000);
+  const [saved,value]=(localStorage.getItem('pocket-day')||'').split('.');
+  if(+saved===day&&/^[\w-]{43}$/.test(value))device=value;
+  else localStorage.setItem('pocket-day',day+'.'+device);
+  localStorage.removeItem('pocket-device')
+ }catch{}
  function tick(){const t=performance.now();if(!hidden)acc+=Math.max(0,Math.min(t,tap+90000)-last);last=t;hidden=document.hidden}
  async function post(path,body,leaving=false){
   const c=new AbortController(),tm=setTimeout(()=>c.abort(),4000);
@@ -51,24 +61,57 @@ function stats(id,invite){
   }finally{clearTimeout(tm)}
  }
  async function send(leaving=false){
-  if(ended||busy||Date.now()<backoff)return;busy=true;
+  if(!running||ended||busy||Date.now()<backoff)return;busy=true;
   try{
    if(!sid){
     const proof=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('stats/v1/'+id+'/'+invite));
     const p=Array.from(new Uint8Array(proof),b=>b.toString(16).padStart(2,'0')).join('');
+    if(!running)return;
     sid=(await post('track/'+id,{device,proof:p})).sid;
     if(!sid)throw Error()
    }
+   if(!running)return;
    tick();const elapsed=Math.min(45,Math.floor(acc/1000));
    await post('pulse',{sid,seq:seq++,elapsed,active:true},leaving);
    acc=Math.max(0,acc-elapsed*1000);fails=0
   }catch{fails++;backoff=Date.now()+Math.min(300000,30000*2**Math.min(4,fails-1))}
   finally{busy=false}
  }
- addEventListener('message',e=>{if(frame&&e.source===frame.contentWindow&&e.data==='pocket-active'){tick();tap=performance.now()}});
- document.addEventListener('visibilitychange',()=>{tick();if(hidden)send(true)});
- addEventListener('pagehide',()=>{tick();send(true)});
- setInterval(()=>{if(!ended&&!document.hidden)send()},25000);send()
+ function active(e){if(frame&&e.source===frame.contentWindow&&e.data==='pocket-active'){tick();tap=performance.now()}}
+ function visibility(){tick();if(hidden)send(true)}
+ function leave(){tick();send(true)}
+ addEventListener('message',active);
+ document.addEventListener('visibilitychange',visibility);
+ addEventListener('pagehide',leave);
+ const timer=setInterval(()=>{if(running&&!ended&&!document.hidden)send()},25000);send();
+ return ()=>{
+  running=false;clearInterval(timer);removeEventListener('message',active);
+  document.removeEventListener('visibilitychange',visibility);removeEventListener('pagehide',leave)
+ }
+}
+function options(id,invite){
+ const setting='pocket-stats';
+ function apply(enabled){
+  choice.checked=enabled;
+  if(!enabled){
+   stopStats?.();stopStats=null;
+   try{localStorage.removeItem('pocket-day');localStorage.removeItem('pocket-device')}catch{}
+  }
+ }
+ let enabled=navigator.globalPrivacyControl!==true&&navigator.doNotTrack!=='1';
+ try{const v=localStorage.getItem(setting);if(v!==null)enabled=v==='on'}catch{}
+ apply(enabled);prefs.hidden=false;
+ el('#options button').onclick=()=>{prefs.open=false};
+ choice.onchange=()=>{
+  apply(choice.checked);
+  try{localStorage.setItem(setting,choice.checked?'on':'off')}catch{}
+ };
+ addEventListener('storage',e=>{if(e.key===setting)apply(e.newValue==='on')});
+ addEventListener('message',e=>{
+  if(!ended&&choice.checked&&!stopStats&&frame&&e.source===frame.contentWindow&&e.data==='pocket-active'){
+   try{stopStats=stats(id,invite)}catch{}
+  }
+ })
 }
 async function run(){
  if(!urlMatch)return paste();
@@ -103,15 +146,12 @@ async function run(){
  title.textContent=document.title=heading?heading[1].split(' · ')[0]:'游戏已就绪';
  const bridge='<meta http-equiv="Content-Security-Policy" content="default-src '+ "'none'; img-src data: blob:; style-src 'unsafe-inline'; media-src data: blob:; script-src 'unsafe-inline' blob:; font-src data:; connect-src data: blob:; worker-src blob:"+'"><script>(()=>{let t=-1000;function mark(e){if(e.isTrusted&&performance.now()-t>800){t=performance.now();parent.postMessage("pocket-active","*")}}addEventListener("pointerdown",mark,true);addEventListener("touchstart",mark,true)})();<\/script>';
  html=/<head(\s[^>]*)?>/i.test(html)?html.replace(/<head(\s[^>]*)?>/i,m=>m+bridge):bridge+html;
- bar.hidden=true;btn.hidden=false;prefs.hidden=false;monitor();
- btn.onclick=()=>{
-  if(ended||frame)return;
-  const allowed=el('#stats').checked;btn.disabled=true;
-  frame=document.createElement('iframe');frame.title=title.textContent;
-  frame.setAttribute('sandbox','allow-scripts');frame.setAttribute('allow','autoplay; fullscreen');
-  frame.srcdoc=html;html='';document.body.append(frame);
-  if(allowed)setTimeout(()=>{if(!ended)try{stats(id,invite)}catch{}},1200);
- }
+ if(ended||frame)return;
+ frame=document.createElement('iframe');frame.title=title.textContent;
+ frame.setAttribute('sandbox','allow-scripts');frame.setAttribute('allow','autoplay; fullscreen');
+ frame.srcdoc=html;html='';document.body.append(frame);
+ monitor();
+ if(el('#options'))try{options(id,invite)}catch{}
 }
 run().catch(()=>fail('暂时无法打开游戏',true))
 })();
